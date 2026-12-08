@@ -158,8 +158,10 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
                        uint64_t vram_cap) {
     uint64_t u = 0;
     if (di.integrated) {  // the device's memory is the host's: leave the system max(8 GiB, 8 % of RAM), and the
-                          // reserve the user asked for
-        const uint64_t keep = std::max<uint64_t>(8 * k_gib, mi.ram_total / 100 * 8);
+                          // reserve the user asked for; MAYA_Q4_IGPU_KEEP_MIB sets what is left instead
+        const int      keep_mib = env_int("MAYA_Q4_IGPU_KEEP_MIB", 0, 1 << 20, -1);
+        const uint64_t keep     = keep_mib >= 0 ? (uint64_t) keep_mib << 20
+                                                : std::max<uint64_t>(8 * k_gib, mi.ram_total / 100 * 8);
         u = std::min<uint64_t>(sub0(di.mem_free, vram_reserve), sub0(q4::os::usable_ram(mi), keep));
     } else {
         u = sub0(di.mem_free, vram_reserve);

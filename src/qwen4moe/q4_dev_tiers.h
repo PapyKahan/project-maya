@@ -18,6 +18,7 @@
 //   MAYA_Q4_GPU_EXPERTS_VRAM=P     at most P percent of the routed experts' bytes in VRAM
 //   MAYA_Q4_GPU_EXPERTS_RAM=P      at most P percent of the others in RAM (the rest: the drive tier)
 //   MAYA_Q4_GPU_KV_RAM=0|1         the KV pages in RAM: 1 always, 0 never (default: from 64K, when VRAM is short)
+//   MAYA_Q4_IGPU_KEEP_MIB=N        an integrated GPU leaves the system N MiB of RAM (default max(8 GiB, 8 % of RAM))
 //   MAYA_Q4_GPU_EXPERT_TABLES=1    every routed expert read through its table, even with all of them in VRAM
 //   MAYA_Q4_EXPERT_PROFILE=FILE    the hot order from a profile (see q4_expert_profile_write)
 //   MAYA_Q4_EXPERT_PROFILE_OUT=FILE  the routing counts of the run are written there when the backend closes
