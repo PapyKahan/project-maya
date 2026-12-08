@@ -225,6 +225,10 @@ struct pf_state {
     std::vector<int32_t>     slot;
     uint64_t                 ns[PF_N]    = {};
     int64_t                  calls[PF_N] = {};
+    // Q4_PROF=2: a key per span (the GEMV path, weight type and shape) and the bytes it reads, folded per key
+    bool                     detail = false;
+    std::vector<std::string> key;
+    std::vector<uint64_t>    bytes;
 };
 
 pf_state & pf() {
@@ -232,9 +236,12 @@ pf_state & pf() {
         pf_state     p;
         const char * e = std::getenv("Q4_PROF");
         p.on           = e != nullptr && std::atoi(e) != 0;
+        p.detail       = e != nullptr && std::atoi(e) >= 2;
         if (p.on) {
             p.ev.resize((size_t) (2 * p.cap));
             p.slot.resize((size_t) p.cap, 0);
+            p.key.resize((size_t) p.cap);
+            p.bytes.resize((size_t) p.cap, 0);
         }
         return p;
     }();
@@ -251,6 +258,10 @@ class pf_span {
         }
         i_         = p.used++;
         p.slot[(size_t) i_] = (int32_t) fam;
+        if (p.detail) {
+            p.key[(size_t) i_].clear();
+            p.bytes[(size_t) i_] = 0;
+        }
         p.ev[(size_t) (2 * i_)] = sycl::ext::oneapi::experimental::submit_profiling_tag(*q_);
 #else
         (void) fam;
@@ -262,6 +273,18 @@ class pf_span {
             pf().ev[(size_t) (2 * i_ + 1)] = sycl::ext::oneapi::experimental::submit_profiling_tag(*q_);
         }
 #endif
+    }
+    // Q4_PROF=2: names what this span ran (folded per name at sync, with the bytes read)
+    void detail(const char * path, const q4a_mm & a) {
+        pf_state & p = pf();
+        if (i_ < 0 || !p.detail) {
+            return;
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%-8s %-7s %5dx%-5d T%d", path, q4::type_name(a.w.type), a.w.n_out, a.w.n_in,
+                      (int) a.T);
+        p.key[(size_t) i_]   = buf;
+        p.bytes[(size_t) i_] = a.w.row_bytes * (uint64_t) a.w.n_out;
     }
     pf_span(const pf_span &)             = delete;
     pf_span & operator=(const pf_span &) = delete;
@@ -278,6 +301,11 @@ void pf_fold() {
         return;
     }
     uint64_t tot = 0;
+    struct det {
+        uint64_t ns = 0, bytes = 0;
+        int64_t  calls = 0;
+    };
+    std::vector<std::pair<std::string, det>> dets;
     for (int i = 0; i < p.used; ++i) {
         try {
             const uint64_t t0 = p.ev[(size_t) (2 * i)].get_profiling_info<sycl::info::event_profiling::command_end>();
@@ -287,6 +315,17 @@ void pf_fold() {
                 p.ns[p.slot[(size_t) i]] += dt;
                 ++p.calls[p.slot[(size_t) i]];
                 tot += dt;
+                if (p.detail && !p.key[(size_t) i].empty()) {
+                    auto it = std::find_if(dets.begin(), dets.end(),
+                                           [&](const std::pair<std::string, det> & d) { return d.first == p.key[(size_t) i]; });
+                    if (it == dets.end()) {
+                        dets.emplace_back(p.key[(size_t) i], det{});
+                        it = dets.end() - 1;
+                    }
+                    it->second.ns += dt;
+                    it->second.bytes += p.bytes[(size_t) i];
+                    ++it->second.calls;
+                }
             }
         } catch (const sycl::exception &) {
         }
@@ -307,6 +346,16 @@ void pf_fold() {
         const int64_t each = p.calls[i] > 0 ? us / p.calls[i] : 0;
         std::fprintf(stderr, "  %-13s %8" PRId64 " us %3" PRId64 ".%" PRId64 "%% %6" PRId64 " groups %7" PRId64 " us/group\n",
                      pf_names[i], us, pc / 10, pc % 10, p.calls[i], each);
+    }
+    if (!dets.empty()) {
+        std::sort(dets.begin(), dets.end(), [](const std::pair<std::string, det> & a, const std::pair<std::string, det> & b) {
+            return a.second.ns > b.second.ns;
+        });
+        for (size_t k = 0; k < dets.size() && k < 24; ++k) {
+            const det & d = dets[k].second;
+            std::fprintf(stderr, "    %-40s %8" PRId64 " us %5" PRId64 " calls %7.1f GB/s\n", dets[k].first.c_str(),
+                         (int64_t) (d.ns / 1000u), d.calls, d.ns > 0 ? (double) d.bytes / (double) d.ns : 0.0);
+        }
     }
     std::fflush(stderr);
     for (int i = 0; i < PF_N; ++i) {
@@ -464,6 +513,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span sp_v(q, PF_GEMV);
         if (any_fast_ && (fast_ || fast_cls_ == q4fast_gdn) &&
             (fast_cls_ != q4fast_head || a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K) && q4s_dec_mm_supported(a)) {
+            sp_v.detail("dec_mm", a);
             q4s_run("dec_mm", [&] { q4s_dec_mm(q, a); });
             return;
         }
@@ -473,6 +523,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const bool gfast = fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4s_gemv_fast_supported(a.w.type);
         const bool fast  = !gfast && fast_ && a.cols == nullptr && a.w.n_in % 32 == 0 && q4s_gemv_q8_supported(a.w.type);
         q4a_mm     c     = a;
+        sp_v.detail(gfast ? "gemvf" : fast ? "gemv_q8" : "gemv", a);
         q4s_run("mm", [&] {
             if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
                 const int64_t ldq = q4_xq_row_floats(a.w.n_in, P);
@@ -571,6 +622,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4s_dec_mm_multi_supported(a, n)) {
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
+            sp_v.detail("dec_mmx", a[0]);
             q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n); });
             return;
         }
@@ -643,6 +695,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (fast_ && q4s_shexp_gu_swiglu_supported(gate, up, y)) {
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
+            sp_v.detail("shexp_gu", gate);
             q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y); });
             return true;
         }
