@@ -208,5 +208,108 @@ int main() {
         sycl::free(xq, q);
         sycl::free(y, q);
     }
-        return 0;
+    // A/B, alternated in one process (the iGPU's clocks drift with its heat): Q4_DECBENCH_AB=1 compares the Q8_0
+    // kernels (one work-group per row, one sub-group per row, the fast GEMV at prec 2)
+    if (const char * ab = std::getenv("Q4_DECBENCH_AB"); ab != nullptr && std::strcmp(ab, "1") == 0) {
+        const int32_t shapes[][2] = { { 260, 8192 }, { 512, 2048 }, { 2048, 512 }, { 1024, 2048 } };
+        for (const auto & sh : shapes) {
+            const uint64_t rb    = q4::row_bytes(q4::T_Q8_0, sh[1]);
+            const uint64_t bytes = rb * (uint64_t) sh[0];
+            const uint64_t step  = (bytes + 255) & ~(uint64_t) 255;
+            const int      K     = (int) std::max<uint64_t>(2, std::min<uint64_t>(256, (256ull << 20) / step + 1));
+            std::vector<uint32_t> hw((size_t) (step / 4));
+            for (auto & u : hw) {
+                u = rng() & 0x3bff3bffu;
+            }
+            uint8_t * w = sycl::malloc_device<uint8_t>((size_t) (step * (uint64_t) K), q);
+            for (int k = 0; k < K; ++k) {
+                q.memcpy(w + (uint64_t) k * step, hw.data(), (size_t) step);
+            }
+            std::vector<float> hx((size_t) sh[1]);
+            std::normal_distribution<float> nd;
+            for (auto & v : hx) {
+                v = nd(rng);
+            }
+            const int64_t ldq = q4_xq_row_floats(sh[1], 2);
+            float *       x   = sycl::malloc_device<float>((size_t) sh[1], q);
+            float *       xq  = sycl::malloc_device<float>((size_t) ldq, q);
+            float *       y   = sycl::malloc_device<float>((size_t) sh[0], q);
+            float *       y2  = sycl::malloc_device<float>((size_t) sh[0], q);
+            q.memcpy(x, hx.data(), hx.size() * sizeof(float)).wait();
+            q4a_mm a{};
+            a.w.type      = q4::T_Q8_0;
+            a.w.n_in      = sh[1];
+            a.w.n_out     = sh[0];
+            a.w.row_bytes = rb;
+            a.x           = x;
+            a.ldx         = sh[1];
+            a.y           = y;
+            a.ldy         = sh[0];
+            a.T           = 1;
+            int  k        = 0;
+            auto launch   = [&](int v, q4a_mm & m) {
+                if (v == 0) {
+                    launch_dec_q8_0_sg16<1>(q, m, (size_t) sh[0], (size_t) 16 * sizeof(float));
+                } else if (v == 1) {
+                    launch_dec_q8_0_rows_sg16<1>(q, m, (size_t) ((sh[0] + 7) / 8));
+                } else {
+                    q4a_mm qa = m;
+                    qa.y      = xq;
+                    qa.ldy    = (int32_t) ldq;
+                    q4s_quant_fast(q, qa, 2);
+                    q4a_mm b = m;
+                    b.x      = xq;
+                    b.ldx    = (int32_t) ldq;
+                    q4s_gemv_fast(q, b, 2);
+                }
+            };
+            auto meas = [&](int v) {
+                const auto t0 = std::chrono::steady_clock::now();
+                int        it = 0;
+                double     el = 0.0;
+                do {
+                    for (int i = 0; i < 20; ++i) {
+                        a.w.data = w + (uint64_t) (k++ % K) * step;
+                        launch(v, a);
+                    }
+                    it += 20;
+                    q.wait();
+                    el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                } while (el < 0.15);
+                return el / it * 1e6;
+            };
+            // the two sub-group kernels against each other on the same weights
+            a.w.data = w;
+            launch(0, a);
+            q4a_mm b = a;
+            b.y      = y2;
+            launch(1, b);
+            q.wait();
+            std::vector<float> h1((size_t) sh[0]), h2((size_t) sh[0]);
+            q.memcpy(h1.data(), y, h1.size() * sizeof(float));
+            q.memcpy(h2.data(), y2, h2.size() * sizeof(float)).wait();
+            double worst = 0.0, scale = 0.0;
+            for (size_t i = 0; i < h1.size(); ++i) {
+                scale = std::max(scale, (double) std::fabs(h1[i]));
+            }
+            for (size_t i = 0; i < h1.size(); ++i) {
+                worst = std::max(worst, (double) std::fabs(h1[i] - h2[i]) / (scale > 0 ? scale : 1.0));
+            }
+            for (int v = 0; v < 3; ++v) {
+                meas(v);
+            }
+            std::printf("A/B q8_0 %dx%d us (rows vs group: %.3g):", sh[0], sh[1], worst);
+            for (int round = 0; round < 3; ++round) {
+                const double g = meas(0), rw = meas(1), f = meas(2);
+                std::printf("  group %.1f rows %.1f gemvf2 %.1f", g, rw, f);
+            }
+            std::printf("\n");
+            sycl::free(w, q);
+            sycl::free(x, q);
+            sycl::free(xq, q);
+            sycl::free(y, q);
+            sycl::free(y2, q);
+        }
+    }
+    return 0;
 }
