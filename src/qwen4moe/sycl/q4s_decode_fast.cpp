@@ -38,12 +38,16 @@ template <int G32> class q4s_k_moef_q4k_down;
 template <int TC> class q4s_k_hc_up_mix_q4k_sg16;
 template <uint32_t TYPE> class q4s_k_moef_iq_up;
 template <uint32_t TYPE> class q4s_k_moef_iq_down;
+class q4s_k_moef_q4k_up_sg16;
 #endif
 
 namespace {
 
 #if Q4_SYCL_SG == 16
 constexpr int q4s_dfast_sg16_nt = 128;
+
+// the routed Q4_K gate/up pass through q4s_moef_q4k_up_sg16_body (a variable so that a bench can compare paths)
+inline bool q4s_moef_q4k_up_sg16_on = true;
 
 inline void q4s_df_k4_sc_pair(uint32_t sw0, uint32_t sw1, uint32_t sw2, int j64, int & sc0, int & mn0, int & sc1,
                               int & mn1) {
@@ -186,6 +190,107 @@ inline void q4s_hc_up_mix_q4k_sg16_body(const q4_item & it, const q4a_hc_mix & a
     }
 }
 
+// Lane l16's share of one Q4_K block (values 64 * (l16 >> 2) + 8 * (l16 & 3) + 0..7 of its low half and the same 8 of
+// its high half) against the matching 16 activations l[] and h[] and their sums sl and sh; the 16 lanes of the
+// sub-group cover the block.
+inline float q4s_df_q4k_blk_sg16(const sycl::sub_group & sg, const uint8_t * b, bool a4, bool a8, int l16,
+                                 const float (&l)[8], const float (&h)[8], float sl, float sh) {
+    const uint32_t hdr = l16 < 4 ? (a4 ? q4q_ld32(b + 4 * l16) : q4d_le32(b + 4 * l16)) : 0u;
+    const uint32_t dm  = sycl::select_from_group(sg, hdr, 0);
+    const uint32_t sw0 = sycl::select_from_group(sg, hdr, 1);
+    const uint32_t sw1 = sycl::select_from_group(sg, hdr, 2);
+    const uint32_t sw2 = sycl::select_from_group(sg, hdr, 3);
+    const float    d   = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+    const float    dmn = q4_f16_to_f32((uint16_t) (dm >> 16));
+    int            sc0, mn0, sc1, mn1;
+    q4s_df_k4_sc_pair(sw0, sw1, sw2, l16 >> 2, sc0, mn0, sc1, mn1);
+    uint32_t qw[2];
+    if (a8) {
+        const sycl::uint2 qv = *reinterpret_cast<const sycl::uint2 *>(b + 16 + 8 * l16);
+        qw[0]                = qv.x();
+        qw[1]                = qv.y();
+    } else {
+        qw[0] = q4d_le32(b + 16 + 8 * l16);
+        qw[1] = q4d_le32(b + 20 + 8 * l16);
+    }
+    float slo = 0.0f;
+    float shi = 0.0f;
+    Q4_UNROLL
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t w = qw[k >> 2] >> (8 * (k & 3));
+        slo              = q4_fma((float) (w & 15u), l[k], slo);
+        shi              = q4_fma((float) ((w >> 4) & 15u), h[k], shi);
+    }
+    float acc = (d * (float) sc0) * slo;
+    acc       = q4_fma(-(dmn * (float) mn0), sl, acc);
+    acc       = q4_fma(d * (float) sc1, shi, acc);
+    return q4_fma(-(dmn * (float) mn1), sh, acc);
+}
+
+// Q4_K routed gate + up + SwiGLU, one (token, expert) pair per grid row: one sub-group of 16 lanes per row of gate
+// and up together, 8 rows per work-group, the lanes added by reduce_over_group.
+inline void q4s_moef_q4k_up_sg16_body(const q4_item & it, const q4a_moe & a) {
+    const int t  = it.by() / a.k_il;
+    const int ju = it.by() - t * a.k_il;
+    if (t >= a.T || ju >= a.k_il) {
+        return;
+    }
+    const int e = a.sel[(int64_t) t * a.lsel + ju];
+    if (e < 0 || (a.down.experts != nullptr && a.down.experts[e] == nullptr)) {
+        return;
+    }
+    const bool       merged = q4a_moe_merged(a);
+    const q4_wdesc & wg     = merged ? a.gate_up : a.gate;
+    const q4_wdesc & wu     = merged ? a.gate_up : a.up;
+    const uint8_t *  bg     = q4d_expert(wg, e);
+    const uint8_t *  bu     = q4d_expert(wu, e);
+    const int        tid    = it.tid();
+    const int        l16    = tid & 15;
+    const int        r      = it.bx() * 8 + (tid >> 4);
+    if (bg == nullptr || bu == nullptr || r >= a.n_ff) {
+        return;
+    }
+    const sycl::sub_group sg   = it.ndi.get_sub_group();
+    const uint8_t *       rg   = bg + (uint64_t) r * wg.row_bytes;
+    const uint8_t *       ru   = bu + (uint64_t) (merged ? r + a.n_ff : r) * wu.row_bytes;
+    const bool            g4   = ((uintptr_t) rg & 3u) == 0u && (wg.row_bytes & 3u) == 0u;
+    const bool            g8   = ((uintptr_t) rg & 7u) == 0u && (wg.row_bytes & 7u) == 0u;
+    const bool            u4   = ((uintptr_t) ru & 3u) == 0u && (wu.row_bytes & 3u) == 0u;
+    const bool            u8   = ((uintptr_t) ru & 7u) == 0u && (wu.row_bytes & 7u) == 0u;
+    const float *         x    = a.cur + (int64_t) t * a.ldx;
+    const bool            xa16 = ((uintptr_t) x & 15u) == 0u;
+    const int             nb   = a.n_embd / 256;
+    const int             xo   = 64 * (l16 >> 2) + (l16 & 3) * 8;
+    float                 ag   = 0.0f;
+    float                 au   = 0.0f;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float * xl = x + bi * 256 + xo;
+        float         l[8], h[8];
+        q4h_ld4(xl, xa16, l[0], l[1], l[2], l[3]);
+        q4h_ld4(xl + 4, xa16, l[4], l[5], l[6], l[7]);
+        q4h_ld4(xl + 32, xa16, h[0], h[1], h[2], h[3]);
+        q4h_ld4(xl + 36, xa16, h[4], h[5], h[6], h[7]);
+        const float sl = ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]));
+        const float sh = ((h[0] + h[1]) + (h[2] + h[3])) + ((h[4] + h[5]) + (h[6] + h[7]));
+        ag = ag + q4s_df_q4k_blk_sg16(sg, rg + (uint64_t) bi * 144u, g4, g8, l16, l, h, sl, sh);
+        au = au + q4s_df_q4k_blk_sg16(sg, ru + (uint64_t) bi * 144u, u4, u8, l16, l, h, sl, sh);
+    }
+    const float vg = sycl::reduce_over_group(sg, ag, sycl::plus<float>());
+    const float vu = sycl::reduce_over_group(sg, au, sycl::plus<float>());
+    if (l16 == 0) {
+        a.act[(int64_t) (t * a.k0 + ju) * a.lda + r] = q4x_silu(vg) * vu;
+    }
+}
+
+void launch_moef_q4k_up_sg16(sycl::queue & q, const q4a_moe & a, size_t gx, size_t gy) {
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for<q4s_k_moef_q4k_up_sg16>(
+            q4s_range(gx, gy, 1, q4s_dfast_sg16_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_dfast_sg16_nt) {
+                q4s_moef_q4k_up_sg16_body(q4_item(ndi), a);
+            });
+    });
+}
+
 template <int TC> void launch_hc_up_mix_q4k_sg16(sycl::queue & q, const q4a_hc_mix & a, size_t gx) {
     q.submit([&](sycl::handler & h) {
         h.parallel_for<q4s_k_hc_up_mix_q4k_sg16<TC>>(
@@ -280,13 +385,21 @@ inline float q4s_iq_dot16(const uint8_t * row, int sb, int ib, int l0, const uin
         return dl * (q4s_iq1_dot8(g0, lut, x0, x1, x2, x3, x4, x5, x6, x7) +
                      q4s_iq1_dot8(g1, lut, y0, y1, y2, y3, y4, y5, y6, y7));
     } else if constexpr (TYPE == q4::T_IQ1_M) {
-        const uint8_t * b      = row + (uint64_t) sb * 56u;
-        const uint32_t  s0     = q4d_le16(b + 48);
-        const uint32_t  s1     = q4d_le16(b + 50);
-        const uint32_t  s2     = q4d_le16(b + 52);
-        const uint32_t  s3     = q4d_le16(b + 54);
-        const float     d      = q4d_f16((s0 >> 12) | ((s1 >> 8) & 0xf0u) | ((s2 >> 4) & 0xf00u) | (s3 & 0xf000u));
-        const uint32_t  sw     = q4d_le16(b + 48 + 2 * (ib >> 1));
+        const uint8_t * b = row + (uint64_t) sb * 56u;
+        // the 8 scale bytes in one 64-bit load when the block allows it (byte by byte they cost more than the rest of
+        // the block's work); the fp16 scale's four nibbles are the top nibbles of the four 16-bit words
+        uint32_t        lo, hi;
+        if (((uintptr_t) b & 7u) == 0u) {
+            const sycl::uint2 sv = *reinterpret_cast<const sycl::uint2 *>(b + 48);
+            lo                   = sv.x();
+            hi                   = sv.y();
+        } else {
+            lo = q4d_le32(b + 48);
+            hi = q4d_le32(b + 52);
+        }
+        const uint32_t dh = ((lo >> 12) & 0xfu) | ((lo >> 24) & 0xf0u) | ((hi >> 4) & 0xf00u) | ((hi >> 16) & 0xf000u);
+        const float    d  = q4_f16_to_f32((uint16_t) dh);
+        const uint32_t sw = ((ib >> 1) < 2 ? lo : hi) >> (16 * ((ib >> 1) & 1));
         const int       rr     = l0 >> 1;
         const int       sh     = 6 * (ib & 1) + 3 * rr;
         const float     dl     = d * (float) (int) (2u * ((sw >> sh) & 7u) + 1u);
@@ -682,6 +795,12 @@ void q4s_moef_gu_swiglu(sycl::queue & q, const q4a_moevf & g, const q4_wdesc & u
 bool q4s_moef_q4k_up_supported(const q4a_moe & a) { return q4g_moef_q4k_up_supported(a); }
 
 void q4s_moef_q4k_up(sycl::queue & q, const q4a_moe & a) {
+#if Q4_SYCL_SG == 16
+    if (q4s_moef_q4k_up_sg16_on) {
+        launch_moef_q4k_up_sg16(q, a, (size_t) ((a.n_ff + 7) / 8), (size_t) (a.T * a.k_il));
+        return;
+    }
+#endif
     const int    nb  = a.n_embd / 256;
     const int    g32 = nb >= 4 ? 4 : (nb >= 2 ? 2 : 1);
     const int    rpb = 8 / g32;
@@ -786,6 +905,7 @@ void q4s_decode_fast_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_hc_up_mix_q4k_sg16<4>>(q, q4s_dfast_sg16_nt, "q4s_hc_up_mix_q4k_sg16<4>");
     q4s_check_kernel<q4s_k_hc_up_mix_q4k_sg16<8>>(q, q4s_dfast_sg16_nt, "q4s_hc_up_mix_q4k_sg16<8>");
     q4s_check_kernel<q4s_k_moef_iq_up<q4::T_IQ1_S>>(q, q4s_dfast_sg16_nt, "q4s_moef_iq_up<IQ1_S>");
+    q4s_check_kernel<q4s_k_moef_q4k_up_sg16>(q, q4s_dfast_sg16_nt, "q4s_moef_q4k_up_sg16");
     q4s_check_kernel<q4s_k_moef_iq_up<q4::T_IQ1_M>>(q, q4s_dfast_sg16_nt, "q4s_moef_iq_up<IQ1_M>");
     q4s_check_kernel<q4s_k_moef_iq_up<q4::T_IQ2_XXS>>(q, q4s_dfast_sg16_nt, "q4s_moef_iq_up<IQ2_XXS>");
     q4s_check_kernel<q4s_k_moef_iq_up<q4::T_IQ2_XS>>(q, q4s_dfast_sg16_nt, "q4s_moef_iq_up<IQ2_XS>");
