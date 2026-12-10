@@ -194,8 +194,32 @@ void q4s_fb_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_fb_moe_comb4>(q, q4fb_nt, "q4s_fb_moe_comb4");
 }
 
+// Diagnostics only, the results are wrong while they are set: MAYA_Q4_SKIP=<name>[,<name>...] skips the launches
+// q4s_run names so (a family's cost is the decode time it takes away), MAYA_Q4_SKIP_MM=<substring> the one-token
+// products whose "<type> <n_out>x<n_in>" holds it.
+bool q4s_skip(const char * fam) {
+    static const std::string list = [] {
+        const char * e = std::getenv("MAYA_Q4_SKIP");
+        return e != nullptr ? "," + std::string(e) + "," : std::string();
+    }();
+    return !list.empty() && list.find("," + std::string(fam) + ",") != std::string::npos;
+}
+
+bool q4s_skip_mm(const q4a_mm & a) {
+    static const char * const sub = std::getenv("MAYA_Q4_SKIP_MM");
+    if (sub == nullptr || *sub == 0) {
+        return false;
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%s %dx%d", q4::type_name(a.w.type), a.w.n_out, a.w.n_in);
+    return std::strstr(buf, sub) != nullptr;
+}
+
 // a launch: a SYCL (or other non-q4) exception becomes q4::error naming the family (3.9)
 template <class F> void q4s_run(const char * fam, F && f) {
+    if (q4s_skip(fam)) {
+        return;
+    }
     try {
         f();
     } catch (const q4::error &) {
@@ -442,7 +466,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void mm(const q4_launch & l, const q4a_mm & a) override {
-        if (a.T <= 0 || a.w.n_out == 0) {
+        if (a.T <= 0 || a.w.n_out == 0 || (a.T == 1 && q4s_skip_mm(a))) {
             return;
         }
         sycl::queue & q = queue(l);
