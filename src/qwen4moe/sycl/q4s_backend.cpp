@@ -693,6 +693,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     return;
                 }
             }
+            if (any_fast_ && q4s_hc_up_mix_q8_supported(a.mix)) {
+                q4s_hc_up_mix_q8(q, a.mix);
+                return;
+            }
             if (any_fast_ && q4s_hc_up_mix_q4k_supported(a.mix)) {
                 q4s_hc_up_mix_q4k(q, a.mix);
                 return;

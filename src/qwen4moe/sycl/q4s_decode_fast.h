@@ -23,6 +23,9 @@ void q4s_hc_combine_norm(sycl::queue & q, const q4a_hc_combine & c, const q4a_no
 bool q4s_hc_up_mix_q4k_supported(const q4a_hc_mix & a);
 void q4s_hc_up_mix_q4k(sycl::queue & q, const q4a_hc_mix & a);
 
+bool q4s_hc_up_mix_q8_supported(const q4a_hc_mix & a);
+void q4s_hc_up_mix_q8(sycl::queue & q, const q4a_hc_mix & a);
+
 bool q4s_gdn_fast_supported(const q4a_gdn & a);
 void q4s_gdn_step_t1(sycl::queue & q, const q4a_gdn & a);
 
