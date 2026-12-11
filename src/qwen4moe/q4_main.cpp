@@ -243,6 +243,7 @@ struct args {
     std::string          drafting    = "auto";
     float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
+    int                  spec_window = 0;      // --spec-window: inputs a drafting step checks at most (0: the choice's)
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
     bool                 sampler_test = false;
     int                  cpu_threads = 0;  // 0: the physical cores
@@ -338,6 +339,8 @@ const char * const USAGE =
     "                           was measured on this PC (--cal-file), measured on --draft-ids' requests when there\n"
     "                           is no record, else the backend's default (the CPU backend: off)\n"
     "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.5; GEN spec_min_p= per request)\n"
+    "  --spec-window N          inputs one drafting step checks at most, 1..16 (1: no drafting; default: the\n"
+    "                           choice's, 4 for the MTP block; GEN spec= per request)\n"
     "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
     "                           MAYA_Q4_DRAFT_IDS)\n"
     "  --sampler-test           check speculative sampling against the plain draw (no model) and exit\n"
@@ -508,6 +511,14 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--spec-min-p needs a number from 0 to 1";
             }
             a.spec_min_p_given = true;
+        } else if (f == "--spec-window") {
+            char * end = nullptr;
+            long   w   = 0;
+            if (!value(v) || (w = std::strtol(v.c_str(), &end, 10), end != v.c_str() + v.size()) || w < 1 ||
+                w > q4::SPEC_MAX) {
+                return "--spec-window needs a whole number from 1 to 16";
+            }
+            a.spec_window = (int) w;
         } else if (f == "--draft-ids") {
             if (!value(a.draft_ids)) {
                 return "--draft-ids needs a file";
@@ -1459,6 +1470,10 @@ int run(int argc, char ** argv) {
         const q4::backend_factory make = [&](bool mtp) { return make_backend(*m, threads, ctx, mtp); };
         dc = q4::choose_drafting(rq, make, std::cerr);
         std::cerr.flush();
+        if (a.spec_window > 0 && (dc.mtp || dc.lookup)) {
+            dc.window = a.spec_window;
+            dc.why += "; --spec-window " + std::to_string(a.spec_window);
+        }
     }
 
     // the backend

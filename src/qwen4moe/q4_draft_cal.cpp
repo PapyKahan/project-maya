@@ -265,6 +265,7 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         bool    mtp, lookup;
         int32_t window = 4;
         double  tok_s  = 0.0;
+        bool    same   = true;  // its greedy answers are the plain ones
     };
     // Group candidates by mtp (false first, then true) so each backend is loaded at most once and never held
     // simultaneously in VRAM. Measure candidate windows (2, 4, 8) for MTP so every card keeps its own fastest bucket.
@@ -281,7 +282,6 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     log.flush();
     const clk::time_point             t0 = clk::now();
     std::vector<std::vector<int32_t>> ref_tokens;
-    bool                              mismatch = false;
     try {
         std::unique_ptr<backend> be;
         bool                     be_mtp = false;
@@ -307,7 +307,7 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
             } else {
                 const size_t n = std::min(toks.size(), ref_tokens.size());
                 for (size_t j = 0; j < n; ++j) {
-                    mismatch = mismatch || toks[j] != ref_tokens[j];
+                    cs[i].same = cs[i].same && toks[j] == ref_tokens[j];
                 }
             }
             const double s = secs_since(t0);
@@ -321,15 +321,22 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         c.why = "--drafting auto: the measurement failed - off";
         return c;
     }
-    if (mismatch) {
+    // a choice whose greedy answers differ from the plain ones (rows that depend on the batch at its window) is left
+    // out; the others stay eligible
+    std::string differ;
+    for (const cand & k : cs) {
+        if (!k.same) {
+            differ += std::string(differ.empty() ? "" : ", ") + draft_choice_name(k.mtp, k.lookup) + "(w" +
+                      std::to_string(k.window) + ")";
+        }
+    }
+    if (!differ.empty()) {
         log << "maya-qwen4moe: WARNING - drafting changed a greedy answer in the measurement (a backend whose rows "
-               "depend on the batch): drafting off\n";
-        c.why = "--drafting auto: a drafted answer differed from the plain one - off";
-        return c;
+               "depend on the batch): left out " << differ << '\n';
     }
     size_t best = 0;
     for (size_t i = 1; i < cs.size(); ++i) {
-        if (cs[i].tok_s > cs[best].tok_s) {
+        if (cs[i].same && cs[i].tok_s > cs[best].tok_s) {
             best = i;
         }
     }
@@ -346,7 +353,8 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         const std::string tag = (k.mtp || k.lookup) ? (std::string(draft_choice_name(k.mtp, k.lookup)) + "(w" +
                                                        std::to_string(k.window) + ")")
                                                     : std::string(draft_choice_name(k.mtp, k.lookup));
-        all += std::string(all.empty() ? "" : ", ") + tag + " " + fmt("%.2f", k.tok_s) + " tok/s";
+        all += std::string(all.empty() ? "" : ", ") + tag + " " + fmt("%.2f", k.tok_s) + " tok/s" +
+               (k.same ? "" : " (answers differ)");
     }
     c.why = "--drafting auto: measured " + all;
     log << "maya-qwen4moe: measured this PC once in " << fmt("%.0f", secs_since(t0)) << " s: drafting - " << c.name()
